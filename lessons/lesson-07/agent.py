@@ -91,6 +91,8 @@ def main():
     session = Session("default")
     while True:
         q = input("你> ").strip()
+        if not q:                # 空输入直接跳过：模型接口不接受空消息（400）
+            continue
         if q in ("exit", "quit"):
             break
         print("\n" + run(session, q, client) + "\n")

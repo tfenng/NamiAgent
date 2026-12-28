@@ -55,6 +55,8 @@ if __name__ == "__main__":
     perms = PermissionManager()   # 整个会话共用，"一直允许"记在它身上
     while True:
         q = input("你> ").strip()
+        if not q:                # 空输入直接跳过：模型接口不接受空消息（400）
+            continue
         if q in ("exit", "quit"):
             break
         print("\n" + run(q, messages, perms) + "\n")
