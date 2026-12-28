@@ -1,7 +1,9 @@
 """agent.py —— 第 6 课起：Agent 核心与输入输出分离（第 8 课接入 MCP，第 9 课支持子 Agent）"""
+import codecs
 import contextvars
 import json
 import os
+import sys
 
 from dotenv import load_dotenv
 
@@ -16,6 +18,25 @@ import subagent    # noqa: F401  导入即注册 delegate（第 9 课）
 
 # Load settings from .env (existing environment variables take precedence).
 load_dotenv()
+
+# ---------- 终端编码兜底 ----------
+# 终端送来的字节不一定是 UTF-8：有些中文终端发的是 GBK，有些 tty 会把多字节字符里的
+# 0x9C 之类控制字符弄坏。UTF-8 解不开会直接抛异常打断程序，这里改成
+# “UTF-8 解不开就用 GB18030 再试一次”，坏字节顶多变成乱码，不会让程序崩。
+def _decode_fallback(exc):
+    if isinstance(exc.object, bytes):
+        try:
+            return exc.object[exc.start:].decode("gb18030"), len(exc.object)
+        except UnicodeDecodeError:
+            pass
+    return "�", exc.end
+
+
+codecs.register_error("nami_gbk", _decode_fallback)
+try:
+    sys.stdin.reconfigure(errors="nami_gbk")   # 本进程里所有 input() 都受益
+except Exception:
+    pass
 
 MODEL = os.environ.get("MODEL", "deepseek-flash")
 CURRENT = contextvars.ContextVar("current_run", default=None)   # 第 9 课：子 Agent 要知道"谁派的我"
