@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from enum import Enum
@@ -11,6 +13,15 @@ from textwrap import indent
 
 # Agent 只允许碰这个目录。默认是启动时的当前目录。
 WORKSPACE = Path(os.environ.get("NAMI_WORKSPACE", os.getcwd())).resolve()
+
+# ---------- OS 级沙箱（bubblewrap）----------
+# 文件工具的路径检查管得住 read_file / write_file / list_dir，管不住 run_shell：
+# 命令里写个绝对路径就出去了。真正的隔离要靠操作系统，这里用 bubblewrap
+# 建一个只有工作区的沙箱——家目录、~/.ssh 在里面根本不存在。
+SANDBOX_BIN = "bwrap"
+SANDBOX_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives")
+SANDBOX_FILES = ("/etc/ld.so.cache", "/etc/passwd", "/etc/localtime", "/etc/nsswitch.conf")
+_sandbox_ok = None      # 探测结果缓存：只试一次
 SKILLS_DIR = WORKSPACE / "skills"   # 第 5 课
 
 
@@ -53,6 +64,57 @@ def resolve_in_workspace(path_str: str) -> Path | None:
         p = WORKSPACE / p
     p = p.resolve()
     return p if p.is_relative_to(WORKSPACE) else None
+
+
+def sandbox_enabled() -> bool:
+    """沙箱总开关，默认开。NAMI_SANDBOX=0 可以关掉（比如要跑联网的构建命令）。"""
+    return os.environ.get("NAMI_SANDBOX", "1").lower() not in ("0", "off", "false")
+
+
+def sandbox_available() -> bool:
+    """这台机器能不能用 bubblewrap。只探测一次，结果缓存。"""
+    global _sandbox_ok
+    if _sandbox_ok is None:
+        _sandbox_ok = False
+        if shutil.which(SANDBOX_BIN):
+            try:
+                p = subprocess.run([SANDBOX_BIN, "--ro-bind", "/", "/",
+                                    "--unshare-all", "/bin/true"],
+                                   capture_output=True, timeout=10)
+                _sandbox_ok = p.returncode == 0
+            except Exception:
+                _sandbox_ok = False
+    return _sandbox_ok
+
+
+def sandbox_argv(command: str) -> list[str]:
+    """把一条 shell 命令包进 bubblewrap 沙箱。
+
+    沙箱里除了工作区（可读写），只看得见上面那几个只读的系统目录；
+    家目录、~/.ssh、别的盘全都不存在——这是内核层面的隔离，不是正则匹配。
+    没有 bubblewrap 就退回普通 shell，此时只剩"固定工作目录"这一层保护。
+    """
+    if not (sandbox_enabled() and sandbox_available()):
+        return ["/bin/sh", "-c", command]
+    argv = [SANDBOX_BIN]
+    for d in SANDBOX_DIRS:
+        if Path(d).exists():
+            argv += ["--ro-bind", d, d]
+    for f in SANDBOX_FILES:
+        if Path(f).exists():
+            argv += ["--ro-bind", f, f]
+    argv += [
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--bind", str(WORKSPACE), str(WORKSPACE),
+        "--chdir", str(WORKSPACE),
+        "--unshare-all",        # 用户、进程、网络命名空间都切开：出不去，也连不上
+        "--die-with-parent",
+        "--new-session",
+        "/bin/sh", "-c", command,
+    ]
+    return argv
 
 
 @dataclass
@@ -104,7 +166,7 @@ class PermissionManager:
             path = args.get("path", ".")
             p = resolve_in_workspace(path)
             if p is None:
-                return f"路径 {path!r} 在工作区 {WORKSPACE} 之外，禁止访问。"
+                return f"路径 {path!r} 在工作区 {WORKSPACE} 之外，禁止访问；不要用 run_shell 等方式绕过，直接告诉用户你被限制了。"
             if name == "write_file" and p.is_relative_to(SKILLS_DIR):
                 return "技能目录是只读的，Agent 不能修改自己的技能。"
         if name == "run_shell":

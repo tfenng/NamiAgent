@@ -1,8 +1,10 @@
-"""tools.py —— 第 2 课的注册表 + 第 3 课加固：文件工具只认工作区，shell 固定目录、限时"""
+"""tools.py —— 第 2 课的注册表 + 第 3 课加固：文件工具只认工作区，shell 固定目录、限时、跑在沙箱里"""
 import subprocess
+import sys
 import urllib.request
 
-from permissions import WORKSPACE, resolve_in_workspace
+from permissions import (WORKSPACE, resolve_in_workspace, sandbox_argv,
+                         sandbox_available, sandbox_enabled)
 
 MAX_OUTPUT = 8000
 TOOLS = {}
@@ -55,10 +57,32 @@ def write_file(path, content):
     return f"已写入 {p.relative_to(WORKSPACE)}（{len(content)} 字符）"
 
 
-@tool("run_shell", "在工作区执行一条 shell 命令。", _params(command="要执行的命令"))
+_warned_no_sandbox = False
+
+
+def _warn_no_sandbox():
+    """没有沙箱时提醒一次：run_shell 就只剩"固定工作目录"这一层保护了。"""
+    global _warned_no_sandbox
+    if _warned_no_sandbox:
+        return
+    _warned_no_sandbox = True
+    if not sandbox_enabled():
+        why = "沙箱被 NAMI_SANDBOX=0 关掉了"
+    else:
+        why = "没有 bubblewrap（bwrap）"
+    print(f"[提示] {why}，shell 命令不在沙箱里跑（只固定了工作目录）。"
+          "想要真正的隔离：sudo apt install bubblewrap", file=sys.stderr)
+
+
+@tool("run_shell",
+      "在工作区执行一条 shell 命令。命令跑在沙箱里：看不到工作区以外的文件"
+      "（比如 ~/.ssh），也连不上网络。找不到工作区外的文件时，请告诉用户它被限制了。",
+      _params(command="要执行的命令"))
 def run_shell(command, timeout=30):
+    if not (sandbox_enabled() and sandbox_available()):
+        _warn_no_sandbox()
     try:
-        p = subprocess.run(command, shell=True, cwd=WORKSPACE,
+        p = subprocess.run(sandbox_argv(command), cwd=WORKSPACE,
                            capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return f"[超时] 命令执行超过 {timeout} 秒，已终止。"

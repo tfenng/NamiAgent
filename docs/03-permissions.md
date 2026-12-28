@@ -11,6 +11,7 @@
 - 只读操作自动放行
 - 有副作用的操作，执行前在终端展示真实参数，等你按 y / n
 - 访问工作区之外的路径、明显的灾难性命令，直接拒绝，你想放行也放不了
+- shell 命令跑在沙箱里，就算你按了 y，它也看不到工作区以外的文件（比如 `~/.ssh`）
 - 被拒绝的原因会回传给模型，让它换条路，而不是卡死或重试
 
 ---
@@ -69,11 +70,19 @@ def run_shell(command):
 ```
 lesson-03/
 ├── agent.py             # 改：接入权限检查
-├── tools.py             # 改：文件工具只认工作区，shell 固定目录
+├── tools.py             # 改：文件工具只认工作区，shell 固定目录、跑在沙箱里
 ├── permissions.py       # 新增
 └── tests/
     └── test_permissions.py  # 新增
 ```
+
+沙箱用的是 bubblewrap（Linux 上的 `bwrap`），装一下更好用：
+
+```bash
+sudo apt install bubblewrap     # Debian / Ubuntu
+```
+
+没装也能跑：这时 `run_shell` 退回旧行为（只固定工作目录），终端会提示你一次。
 
 先写 `permissions.py`（需要 Python 3.9+）：
 
@@ -83,6 +92,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from enum import Enum
@@ -91,6 +102,15 @@ from textwrap import indent
 
 # Agent 只允许碰这个目录。默认是启动时的当前目录。
 WORKSPACE = Path(os.environ.get("NAMI_WORKSPACE", os.getcwd())).resolve()
+
+# ---------- OS 级沙箱（bubblewrap）----------
+# 文件工具的路径检查管得住 read_file / write_file / list_dir，管不住 run_shell：
+# 命令里写个绝对路径就出去了。真正的隔离要靠操作系统，这里用 bubblewrap
+# 建一个只有工作区的沙箱——家目录、~/.ssh 在里面根本不存在。
+SANDBOX_BIN = "bwrap"
+SANDBOX_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives")
+SANDBOX_FILES = ("/etc/ld.so.cache", "/etc/passwd", "/etc/localtime", "/etc/nsswitch.conf")
+_sandbox_ok = None      # 探测结果缓存：只试一次
 
 
 class Risk(Enum):
@@ -131,6 +151,57 @@ def resolve_in_workspace(path_str: str) -> Path | None:
         p = WORKSPACE / p
     p = p.resolve()
     return p if p.is_relative_to(WORKSPACE) else None
+
+
+def sandbox_enabled() -> bool:
+    """沙箱总开关，默认开。NAMI_SANDBOX=0 可以关掉（比如要跑联网的构建命令）。"""
+    return os.environ.get("NAMI_SANDBOX", "1").lower() not in ("0", "off", "false")
+
+
+def sandbox_available() -> bool:
+    """这台机器能不能用 bubblewrap。只探测一次，结果缓存。"""
+    global _sandbox_ok
+    if _sandbox_ok is None:
+        _sandbox_ok = False
+        if shutil.which(SANDBOX_BIN):
+            try:
+                p = subprocess.run([SANDBOX_BIN, "--ro-bind", "/", "/",
+                                    "--unshare-all", "/bin/true"],
+                                   capture_output=True, timeout=10)
+                _sandbox_ok = p.returncode == 0
+            except Exception:
+                _sandbox_ok = False
+    return _sandbox_ok
+
+
+def sandbox_argv(command: str) -> list[str]:
+    """把一条 shell 命令包进 bubblewrap 沙箱。
+
+    沙箱里除了工作区（可读写），只看得见上面那几个只读的系统目录；
+    家目录、~/.ssh、别的盘全都不存在——这是内核层面的隔离，不是正则匹配。
+    没有 bubblewrap 就退回普通 shell，此时只剩"固定工作目录"这一层保护。
+    """
+    if not (sandbox_enabled() and sandbox_available()):
+        return ["/bin/sh", "-c", command]
+    argv = [SANDBOX_BIN]
+    for d in SANDBOX_DIRS:
+        if Path(d).exists():
+            argv += ["--ro-bind", d, d]
+    for f in SANDBOX_FILES:
+        if Path(f).exists():
+            argv += ["--ro-bind", f, f]
+    argv += [
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--bind", str(WORKSPACE), str(WORKSPACE),
+        "--chdir", str(WORKSPACE),
+        "--unshare-all",        # 用户、进程、网络命名空间都切开：出不去，也连不上
+        "--die-with-parent",
+        "--new-session",
+        "/bin/sh", "-c", command,
+    ]
+    return argv
 
 
 @dataclass
@@ -181,7 +252,7 @@ class PermissionManager:
         if name in ("read_file", "write_file", "list_dir"):
             path = args.get("path", ".")
             if resolve_in_workspace(path) is None:
-                return f"路径 {path!r} 在工作区 {WORKSPACE} 之外，禁止访问。"
+                return f"路径 {path!r} 在工作区 {WORKSPACE} 之外，禁止访问；不要用 run_shell 等方式绕过，直接告诉用户你被限制了。"
         if name == "run_shell":
             cmd = args.get("command", "")
             for pat in SHELL_DENY_PATTERNS:
@@ -287,7 +358,8 @@ perms = PermissionManager()
 权限检查通过了，不代表工具内部可以随便拼路径。**检查的路径和打开的路径必须是同一个**，否则检查就形同虚设。
 
 ```python
-from permissions import WORKSPACE, resolve_in_workspace
+from permissions import (WORKSPACE, resolve_in_workspace, sandbox_argv,
+                         sandbox_available, sandbox_enabled)
 
 
 @tool("read_file", "读取一个文本文件的内容。", _params(path="文件路径"))
@@ -308,13 +380,35 @@ def write_file(path, content):
     return f"已写入 {p.relative_to(WORKSPACE)}（{len(content)} 字符）"
 ```
 
-`list_dir` 同理。`run_shell` 改两处：工作目录固定为工作区，超时后返回提示而不是抛异常。输出截断不用再写，第 2 课的 `execute` 已经统一做了。
+`list_dir` 同理。`run_shell` 改三处：工作目录固定为工作区、命令跑在沙箱里、超时后返回提示而不是抛异常。输出截断不用再写，第 2 课的 `execute` 已经统一做了。
 
 ```python
-@tool("run_shell", "在工作区执行一条 shell 命令。", _params(command="要执行的命令"))
+_warned_no_sandbox = False
+
+
+def _warn_no_sandbox():
+    """没有沙箱时提醒一次：run_shell 就只剩"固定工作目录"这一层保护了。"""
+    global _warned_no_sandbox
+    if _warned_no_sandbox:
+        return
+    _warned_no_sandbox = True
+    if not sandbox_enabled():
+        why = "沙箱被 NAMI_SANDBOX=0 关掉了"
+    else:
+        why = "没有 bubblewrap（bwrap）"
+    print(f"[提示] {why}，shell 命令不在沙箱里跑（只固定了工作目录）。"
+          "想要真正的隔离：sudo apt install bubblewrap", file=sys.stderr)
+
+
+@tool("run_shell",
+      "在工作区执行一条 shell 命令。命令跑在沙箱里：看不到工作区以外的文件"
+      "（比如 ~/.ssh），也连不上网络。找不到工作区外的文件时，请告诉用户它被限制了。",
+      _params(command="要执行的命令"))
 def run_shell(command, timeout=30):
+    if not (sandbox_enabled() and sandbox_available()):
+        _warn_no_sandbox()
     try:
-        p = subprocess.run(command, shell=True, cwd=WORKSPACE,
+        p = subprocess.run(sandbox_argv(command), cwd=WORKSPACE,
                            capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return f"[超时] 命令执行超过 {timeout} 秒，已终止。"
@@ -322,7 +416,10 @@ def run_shell(command, timeout=30):
 ```
 
 - 固定目录：相对路径的命令都从工作区出发。
+- 跑在沙箱里：`sandbox_argv` 把命令包进 bubblewrap，沙箱里除了工作区（可读写）和几个只读系统目录，什么都看不见。这一条堵住了第 3 课最大的漏洞——`ls ~/.ssh` 这种绕过。
 - 超时提示：模型看到"超时"，就知道该换一种更轻的做法，而不是只看到一个异常。
+
+> 沙箱需要系统里装了 bubblewrap（`sudo apt install bubblewrap`）。没装就退回旧行为（只固定工作目录），并在终端提示你一次。临时不想沙箱可以用 `NAMI_SANDBOX=0` 关掉。
 
 ---
 
@@ -359,9 +456,27 @@ Agent> 好的。notes 下的 .tmp 文件是：a.tmp、b.tmp、c.tmp。确认要�
 ```
 你> 看看我的 ~/.ssh 下面有什么
 
-[权限拒绝] 路径 '~/.ssh' 在工作区 /home/you/agent-workspace 之外，禁止访问。
+[权限拒绝] 路径 '~/.ssh' 在工作区 /home/you/agent-workspace 之外，禁止访问；不要用 run_shell 等方式绕过，直接告诉用户你被限制了。
 Agent> 这个路径在工作区之外，我没有访问权限。
 ```
+
+模型要是想绕道 `run_shell`，沙箱会把它拦下来：
+
+```
+你> 看看我的 ~/.ssh 下面有什么
+
+🔧 run_shell({"command": "ls -la ~/.ssh"})
+
+⚠️  Agent 想执行：run_shell
+  $ ls -la ~/.ssh
+[y]允许 / [n]拒绝 > y
+
+[exit 2]
+ls: cannot access '/home/you/.ssh': No such file or directory
+Agent> 你的 ~/.ssh 目录在我能访问的范围之外，我看不到它。
+```
+
+注意这里的差别：即使你按了 `y`，命令也确实执行了，但它在一个只看得到工作区的沙箱里跑，`~/.ssh` 在那个沙箱里**根本不存在**。这就是"审批"和"隔离"两根轴的区别——审批管的是"要不要做"，隔离管的是"能不能做到"。
 
 ---
 
@@ -443,8 +558,10 @@ pytest -q
 **1. 黑名单不是边界。**
 `SHELL_DENY_PATTERNS` 只能拦住直白的危险写法。`python -c "import shutil; shutil.rmtree('/')"`、拼接字符串、base64 解码后再执行，都能绕过正则。它的作用是挡住模型"手滑"生成的明显错误，不是防御一个有意绕过的人。
 
-**2. 路径检查只覆盖文件工具。**
-`run_shell` 里的 `cat ~/.ssh/id_rsa` 不经过 `resolve_in_workspace`，`cwd=WORKSPACE` 也只是起始目录，命令里照样可以 `cd /`。所以 `run_shell` 必须过人工确认，也不提供"一直允许"。真正的隔离需要操作系统层面：容器、受限用户、只读挂载。
+**2. 路径检查只覆盖文件工具，隔离靠沙箱补上。**
+`run_shell` 里的 `cat ~/.ssh/id_rsa` 不经过 `resolve_in_workspace`，光靠 `cwd=WORKSPACE` 也拦不住——那只是起始目录，命令里照样可以 `cd /`。所以第 3 课给 `run_shell` 加了 bubblewrap 沙箱：工作区以外的文件在沙箱里不存在，内核层面挡住，不需要你每次都盯着一眼就按 `y`。
+
+但沙箱也不是万能的：它挡的是"命令碰到了工作区外的路径"，不是"命令本身有恶意"。模型完全可以在工作区里删掉你的项目、把内容写进一个它能读到的文件里再想办法送出去。真要防这些，还得靠只读挂载、受限用户、容器这类更强的手段。
 
 **3. 确认疲劳。**
 每次都弹确认，用户第20次就会不看内容直接按 y。这就是为什么要做 SAFE / CONFIRM 分级，把确认留给真正有副作用的操作。确认次数越少、越有信息量，这道闸门才越有效。
@@ -483,7 +600,7 @@ pytest -q
 
 - 新增 `permissions.py`：硬规则、风险分级、人工确认三道关
 - `agent.py`：新增 `handle_call`，工具调用前先 `perms.check`，拒绝原因作为 tool 结果回传
-- `tools.py`：文件工具统一用 `resolve_in_workspace`，`run_shell` 固定工作目录、超时返回提示
+- `tools.py`：文件工具统一用 `resolve_in_workspace`，`run_shell` 固定工作目录、跑在 bubblewrap 沙箱里、超时返回提示
 - 新增 `tests/test_permissions.py`：6 个测试覆盖关键路径
 
 三个可以带走的设计原则：

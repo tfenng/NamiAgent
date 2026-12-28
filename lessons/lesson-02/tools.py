@@ -66,7 +66,6 @@ def fetch_url(url):
     with urllib.request.urlopen(req, timeout=15) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
-
 @tool("get_time","当前时间",_params())
 def get_time():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")

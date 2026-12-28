@@ -103,6 +103,8 @@ export API_KEY=你的模型密钥
 export NAMI_WORKSPACE=~/agent-workspace   # 第 3 课起，Agent 只能操作这个目录
 mkdir -p $NAMI_WORKSPACE
 
+sudo apt install bubblewrap     # 可选：第 3 课的 shell 沙箱，装了 Agent 就看不到工作区以外的文件
+
 cd lessons/lesson-05
 python agent.py
 ```
@@ -144,12 +146,15 @@ DeepSeek 默认开启思考模式，模型返回的思考过程（`reasoning_con
 | `MODEL` | 模型名 | `deepseek-flash` |
 | `NAMI_WORKSPACE` | Agent 的工作区（第 3 课起） | 启动时所在的目录 |
 | `NAMI_STATE_DIR` | 会话记录、定时任务等状态（第 4 课起），放在工作区之外 | `~/.nami-agent` |
+| `NAMI_SANDBOX` | 第 3 课的 shell 沙箱开关，设 `0` 关掉（关掉后命令不再限制在工作区） | `1` |
 
 第 6 课起的 `bot.py` 还需要 `TG_BOT_TOKEN` 和 `TG_ALLOWED_USERS`，见第 6 课。第 8 课起可以接入 MCP 服务器，配置放在 `~/.nami-agent/mcp.json`，格式见第 8 课。
 
 ## 安全提醒
 
 这是教学代码，Agent 会真的执行命令、读写文件。第 3 课的权限机制能挡住误操作和低成本的越界，**挡不住有意的攻击**（第 3 课第八节专门讲了它防不住什么）。
+
+装上 bubblewrap 后，`run_shell` 会跑在沙箱里，工作区以外的文件（`~/.ssh`、`~/.aws` 等）在沙箱里根本不存在，即使你按了 `y` 也读不到。
 
 请在专门的工作区目录里运行，不要把工作区指向你的主目录。
 

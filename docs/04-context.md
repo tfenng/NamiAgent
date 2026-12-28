@@ -181,7 +181,7 @@ def load_session(name):
 
 这里有个前提：messages 里的每一项都得是**纯 dict**。这就是第 1 课起我们一直用 `msg.model_dump(exclude_none=True)` 的原因。
 
-**会话文件放在哪，是一个安全问题。** 会话记录里有你和 Agent 的全部对话。如果把它放在工作区里（比如 `./.sessions/`），Agent 就能用 `read_file` 读到，甚至用 `write_file` 改写自己的历史。所以它放在 `~/.nami-agent/sessions/`，在工作区之外，第 3 课的路径检查会把 Agent 的文件工具挡在外面（`run_shell` 仍然可以 `cat` 到它，但每条命令都要你确认）。原则是：**程序自己的状态，不和 Agent 能碰的文件放在一起。** 第 7 课的定时任务也会放在这里。
+**会话文件放在哪，是一个安全问题。** 会话记录里有你和 Agent 的全部对话。如果把它放在工作区里（比如 `./.sessions/`），Agent 就能用 `read_file` 读到，甚至用 `write_file` 改写自己的历史。所以它放在 `~/.nami-agent/sessions/`，在工作区之外，第 3 课的路径检查会把 Agent 的文件工具挡在外面（`run_shell` 也碰不到它——第 3 课给它加了沙箱，沙箱里只有工作区）。原则是：**程序自己的状态，不和 Agent 能碰的文件放在一起。** 第 7 课的定时任务也会放在这里。
 
 ---
 
