@@ -12,7 +12,11 @@ import os
 import subprocess
 import sys
 
+from dotenv import load_dotenv
 from openai import OpenAI
+
+# Load settings from .env (existing environment variables take precedence).
+load_dotenv()
 
 client = OpenAI(
     api_key=os.environ["API_KEY"],

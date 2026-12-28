@@ -3,6 +3,8 @@ import contextvars
 import json
 import os
 
+from dotenv import load_dotenv
+
 from context import (truncate_tool_result, clear_old_tool_results, compact,
                      save_session, load_session)
 from permissions import PermissionManager
@@ -12,6 +14,9 @@ import scheduler   # noqa: F401  导入即注册 schedule_task 等（第 7 课�
 import mcp_client  # 第 8 课
 import subagent    # noqa: F401  导入即注册 delegate（第 9 课）
 import planning    # 第 10 课
+
+# Load settings from .env (existing environment variables take precedence).
+load_dotenv()
 
 MODEL = os.environ.get("MODEL", "deepseek-flash")
 CURRENT = contextvars.ContextVar("current_run", default=None)   # 第 9 课：子 Agent 要知道"谁派的我"

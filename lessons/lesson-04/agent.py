@@ -2,12 +2,16 @@
 import json
 import os
 
+from dotenv import load_dotenv
 from openai import OpenAI
 
 from context import (truncate_tool_result, clear_old_tool_results, compact,
                      save_session, load_session)
 from permissions import PermissionManager
 from tools import get_schemas, execute
+
+# Load settings from .env (existing environment variables take precedence).
+load_dotenv()
 
 client = OpenAI(
     api_key=os.environ["API_KEY"],
