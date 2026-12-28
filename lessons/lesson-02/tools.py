@@ -1,4 +1,5 @@
 """tools.py —— 第 2 课：工具注册表 + 统一执行器"""
+import datetime
 import subprocess
 import urllib.request
 from pathlib import Path
@@ -65,6 +66,10 @@ def fetch_url(url):
     with urllib.request.urlopen(req, timeout=15) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
+
+@tool("get_time","当前时间",_params())
+def get_time():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 def execute(name, args):
     """执行工具，永远返回字符串，永远不抛异常"""
